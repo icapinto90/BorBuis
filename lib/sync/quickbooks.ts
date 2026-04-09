@@ -175,6 +175,87 @@ export async function syncQuickBooks(organisationId: string): Promise<void> {
       });
     }
 
+    // Sync expense transactions from Purchase records
+    const purchases = await qbQuery(
+      token,
+      realmId,
+      "SELECT * FROM Purchase MAXRESULTS 1000"
+    ) as Array<{
+      Id: string; TxnDate: string; TotalAmt: number;
+      AccountRef?: { name: string };
+      EntityRef?: { name: string };
+      PrivateNote?: string;
+    }>;
+
+    for (const p of purchases) {
+      await db.transaction.upsert({
+        where: {
+          organisationId_provider_externalId: {
+            organisationId,
+            provider: "quickbooks",
+            externalId: `purchase-${p.Id}`,
+          },
+        },
+        update: {
+          amount: p.TotalAmt,
+          date: new Date(p.TxnDate),
+          category: p.AccountRef?.name ?? null,
+          customerVendor: p.EntityRef?.name ?? null,
+          description: p.PrivateNote ?? null,
+        },
+        create: {
+          organisationId,
+          provider: "quickbooks",
+          externalId: `purchase-${p.Id}`,
+          type: "expense",
+          amount: p.TotalAmt,
+          date: new Date(p.TxnDate),
+          category: p.AccountRef?.name ?? null,
+          customerVendor: p.EntityRef?.name ?? null,
+          description: p.PrivateNote ?? null,
+        },
+      });
+    }
+
+    // Sync income transactions from Deposit records
+    const deposits = await qbQuery(
+      token,
+      realmId,
+      "SELECT * FROM Deposit MAXRESULTS 1000"
+    ) as Array<{
+      Id: string; TxnDate: string; TotalAmt: number;
+      DepositToAccountRef?: { name: string };
+      PrivateNote?: string;
+    }>;
+
+    for (const d of deposits) {
+      await db.transaction.upsert({
+        where: {
+          organisationId_provider_externalId: {
+            organisationId,
+            provider: "quickbooks",
+            externalId: `deposit-${d.Id}`,
+          },
+        },
+        update: {
+          amount: d.TotalAmt,
+          date: new Date(d.TxnDate),
+          category: d.DepositToAccountRef?.name ?? null,
+          description: d.PrivateNote ?? null,
+        },
+        create: {
+          organisationId,
+          provider: "quickbooks",
+          externalId: `deposit-${d.Id}`,
+          type: "income",
+          amount: d.TotalAmt,
+          date: new Date(d.TxnDate),
+          category: d.DepositToAccountRef?.name ?? null,
+          description: d.PrivateNote ?? null,
+        },
+      });
+    }
+
     await db.accountingConnection.update({
       where: { id: conn.id },
       data: { syncStatus: "idle", lastSyncedAt: new Date() },

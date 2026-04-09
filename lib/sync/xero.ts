@@ -154,6 +154,43 @@ export async function syncXero(organisationId: string): Promise<void> {
       });
     }
 
+    // Sync bank transactions (SPEND = expense, RECEIVE = income)
+    const bankTxnResp = await xero.accountingApi.getBankTransactions(tenantId);
+    for (const txn of bankTxnResp.body.bankTransactions ?? []) {
+      if (!txn.bankTransactionID) continue;
+      const type = txn.type === "SPEND" ? "expense" : "income";
+      const amount = txn.total ?? 0;
+      const contact = txn.contact?.name ?? null;
+      const account = txn.bankAccount?.name ?? null;
+
+      await db.transaction.upsert({
+        where: {
+          organisationId_provider_externalId: {
+            organisationId,
+            provider: "xero",
+            externalId: txn.bankTransactionID,
+          },
+        },
+        update: {
+          type,
+          amount,
+          date: txn.date ? new Date(txn.date) : new Date(),
+          category: account,
+          customerVendor: contact,
+        },
+        create: {
+          organisationId,
+          provider: "xero",
+          externalId: txn.bankTransactionID,
+          type,
+          amount,
+          date: txn.date ? new Date(txn.date) : new Date(),
+          category: account,
+          customerVendor: contact,
+        },
+      });
+    }
+
     await db.accountingConnection.update({
       where: { id: conn.id },
       data: { syncStatus: "idle", lastSyncedAt: new Date() },
