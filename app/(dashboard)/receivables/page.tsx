@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { db } from "@/lib/db";
 
 const DEMO_ORG_ID = process.env.DEMO_ORG_ID ?? "";
@@ -10,86 +11,158 @@ const AGING_BUCKETS = [
   { label: "90+ days", minDays: 90, maxDays: Infinity },
 ];
 
-export default async function ReceivablesPage() {
+type SortCol = "customer" | "amount" | "outstanding" | "dueDate" | "daysOutstanding";
+type SortDir = "asc" | "desc";
+
+function SortHeader({
+  col,
+  label,
+  currentSort,
+  currentDir,
+}: {
+  col: SortCol;
+  label: string;
+  currentSort: SortCol;
+  currentDir: SortDir;
+}) {
+  const isActive = currentSort === col;
+  const nextDir: SortDir = isActive && currentDir === "asc" ? "desc" : "asc";
+  const arrow = isActive ? (currentDir === "asc" ? " ↑" : " ↓") : "";
+  return (
+    <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+      <Link
+        href={`?sort=${col}&dir=${nextDir}`}
+        className={`hover:text-gray-800 ${isActive ? "text-gray-800" : ""}`}
+      >
+        {label}{arrow}
+      </Link>
+    </th>
+  );
+}
+
+export default async function ReceivablesPage({
+  searchParams,
+}: {
+  searchParams: { sort?: string; dir?: string };
+}) {
+  const params = searchParams;
+  const sortCol = (params.sort as SortCol | undefined) ?? "dueDate";
+  const sortDir: SortDir = params.dir === "desc" ? "desc" : "asc";
+
   const invoices = await db.invoice.findMany({
     where: {
       organisationId: DEMO_ORG_ID,
       status: { in: ["sent", "partial", "overdue"] },
     },
-    orderBy: { dueDate: "asc" },
   });
 
   const now = new Date();
 
+  const enriched = invoices.map((inv) => {
+    const outstanding = Number(inv.amount) - Number(inv.amountPaid);
+    const daysOutstanding = inv.dueDate
+      ? Math.floor((now.getTime() - inv.dueDate.getTime()) / 86400000)
+      : 0;
+    return { ...inv, outstanding, daysOutstanding };
+  });
+
+  enriched.sort((a, b) => {
+    let cmp = 0;
+    if (sortCol === "customer") cmp = a.customer.localeCompare(b.customer);
+    else if (sortCol === "amount") cmp = Number(a.amount) - Number(b.amount);
+    else if (sortCol === "outstanding") cmp = a.outstanding - b.outstanding;
+    else if (sortCol === "daysOutstanding") cmp = a.daysOutstanding - b.daysOutstanding;
+    else {
+      // dueDate
+      const aTime = a.dueDate?.getTime() ?? 0;
+      const bTime = b.dueDate?.getTime() ?? 0;
+      cmp = aTime - bTime;
+    }
+    return sortDir === "desc" ? -cmp : cmp;
+  });
+
   const bucketed = AGING_BUCKETS.map((bucket) => ({
     ...bucket,
-    invoices: invoices.filter((inv) => {
+    invoices: enriched.filter((inv) => {
       if (!inv.dueDate) return bucket.label === "Current";
-      const daysOverdue = Math.floor(
-        (now.getTime() - inv.dueDate.getTime()) / 86400000
-      );
-      return daysOverdue > bucket.minDays && daysOverdue <= bucket.maxDays;
+      return inv.daysOutstanding > bucket.minDays && inv.daysOutstanding <= bucket.maxDays;
     }),
   }));
 
+  const totalOutstanding = enriched.reduce((s, inv) => s + inv.outstanding, 0);
+  const overdueCount = enriched.filter((inv) => inv.daysOutstanding > 0).length;
+
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-semibold text-gray-900">Receivables (AR)</h1>
+      <div className="flex items-baseline justify-between">
+        <h1 className="text-2xl font-semibold text-gray-900">Receivables (AR)</h1>
+        <div className="text-sm text-gray-500">
+          {overdueCount > 0 && (
+            <span className="text-red-600 font-medium">{overdueCount} overdue · </span>
+          )}
+          Total outstanding: <span className="font-semibold text-gray-900">${totalOutstanding.toLocaleString()}</span>
+        </div>
+      </div>
 
+      {/* Aging buckets */}
       <div className="grid grid-cols-5 gap-3">
         {bucketed.map((bucket) => {
-          const total = bucket.invoices.reduce(
-            (s, inv) => s + Number(inv.amount) - Number(inv.amountPaid),
-            0
-          );
+          const total = bucket.invoices.reduce((s, inv) => s + inv.outstanding, 0);
+          const isOverdue = bucket.label !== "Current";
           return (
             <div
               key={bucket.label}
-              className="bg-white border border-gray-200 rounded-lg p-4 text-center"
+              className={`border rounded-lg p-4 text-center ${
+                isOverdue && bucket.invoices.length > 0
+                  ? "bg-red-50 border-red-200"
+                  : "bg-white border-gray-200"
+              }`}
             >
               <p className="text-xs text-gray-500">{bucket.label}</p>
-              <p className="text-xl font-semibold text-gray-900 mt-1">
+              <p className={`text-xl font-semibold mt-1 ${isOverdue && bucket.invoices.length > 0 ? "text-red-700" : "text-gray-900"}`}>
                 ${total.toLocaleString()}
               </p>
-              <p className="text-xs text-gray-400">{bucket.invoices.length} invoices</p>
+              <p className="text-xs text-gray-400">{bucket.invoices.length} invoice{bucket.invoices.length !== 1 ? "s" : ""}</p>
             </div>
           );
         })}
       </div>
 
+      {/* Invoice table */}
       <div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
         <table className="min-w-full divide-y divide-gray-200">
           <thead className="bg-gray-50">
             <tr>
-              {["Customer", "Amount", "Paid", "Outstanding", "Due Date", "Status"].map((h) => (
-                <th
-                  key={h}
-                  className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider"
-                >
-                  {h}
-                </th>
-              ))}
+              <SortHeader col="customer" label="Customer" currentSort={sortCol} currentDir={sortDir} />
+              <SortHeader col="amount" label="Amount" currentSort={sortCol} currentDir={sortDir} />
+              <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Paid</th>
+              <SortHeader col="outstanding" label="Outstanding" currentSort={sortCol} currentDir={sortDir} />
+              <SortHeader col="dueDate" label="Due Date" currentSort={sortCol} currentDir={sortDir} />
+              <SortHeader col="daysOutstanding" label="Days Out" currentSort={sortCol} currentDir={sortDir} />
+              <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
             </tr>
           </thead>
           <tbody className="bg-white divide-y divide-gray-100">
-            {invoices.length === 0 ? (
+            {enriched.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-sm text-gray-400">
+                <td colSpan={7} className="px-4 py-8 text-center text-sm text-gray-400">
                   No open invoices. Connect QuickBooks or Xero to sync.
                 </td>
               </tr>
             ) : (
-              invoices.map((inv) => {
-                const outstanding = Number(inv.amount) - Number(inv.amountPaid);
-                const isOverdue = inv.dueDate && inv.dueDate < now;
+              enriched.map((inv) => {
+                const isOverdue = inv.daysOutstanding > 0;
                 return (
-                  <tr key={inv.id}>
+                  <tr key={inv.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3 text-sm text-gray-900">{inv.customer}</td>
                     <td className="px-4 py-3 text-sm text-gray-700">${Number(inv.amount).toLocaleString()}</td>
                     <td className="px-4 py-3 text-sm text-gray-700">${Number(inv.amountPaid).toLocaleString()}</td>
-                    <td className="px-4 py-3 text-sm font-medium text-gray-900">${outstanding.toLocaleString()}</td>
+                    <td className="px-4 py-3 text-sm font-medium text-gray-900">${inv.outstanding.toLocaleString()}</td>
                     <td className={`px-4 py-3 text-sm ${isOverdue ? "text-red-600 font-medium" : "text-gray-700"}`}>
                       {inv.dueDate ? inv.dueDate.toLocaleDateString() : "—"}
+                    </td>
+                    <td className={`px-4 py-3 text-sm font-medium ${isOverdue ? "text-red-600" : "text-gray-500"}`}>
+                      {isOverdue ? `+${inv.daysOutstanding}d` : inv.daysOutstanding < 0 ? `${Math.abs(inv.daysOutstanding)}d left` : "Today"}
                     </td>
                     <td className="px-4 py-3">
                       <span className={`inline-flex px-2 py-0.5 text-xs rounded-full font-medium ${
