@@ -57,12 +57,13 @@ model Organisation {
   createdAt   DateTime                @default(now())
   updatedAt   DateTime                @updatedAt
   users       User[]
-  connections AccountingConnection[]
-  transactions Transaction[]
-  invoices    Invoice[]
-  bills       Bill[]
-  snapshots   CashFlowSnapshot[]
-  alerts      Alert[]
+  connections    AccountingConnection[]
+  transactions   Transaction[]
+  invoices       Invoice[]
+  bills          Bill[]
+  snapshots      CashFlowSnapshot[]
+  alerts         Alert[]
+  alertSettings  AlertSettings?
 }
 
 model AccountingConnection {
@@ -170,4 +171,15 @@ model Alert {
   organisation   Organisation @relation(fields: [organisationId], references: [id])
 
   @@index([organisationId, resolvedAt])
+}
+
+model AlertSettings {
+  id                  String       @id @default(cuid())
+  organisationId      String       @unique
+  runwayWarningDays   Int          @default(60)
+  runwayCriticalDays  Int          @default(30)
+  emailNotifications  Boolean      @default(false)
+  notificationEmail   String?
+  updatedAt           DateTime     @updatedAt
+  organisation        Organisation @relation(fields: [organisationId], references: [id])
 }

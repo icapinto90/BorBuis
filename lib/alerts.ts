@@ -1,19 +1,30 @@
 /**
  * Alert engine — checks an organisation for actionable conditions
  * and creates Alert records if not already open.
+ *
+ * Thresholds are configurable via AlertSettings. Falls back to defaults
+ * if no settings record exists for the organisation.
  */
 import { db } from "@/lib/db";
+import { sendAlertEmail } from "@/lib/email";
 
-const RUNWAY_WARNING_DAYS = 30;
-const RUNWAY_CRITICAL_DAYS = 14;
+const DEFAULT_RUNWAY_WARNING_DAYS = 60;
+const DEFAULT_RUNWAY_CRITICAL_DAYS = 30;
 
 export async function runAlertChecks(organisationId: string): Promise<void> {
-  await checkRunwayAlert(organisationId);
-  await checkOverdueInvoices(organisationId);
-  await checkLargeBillsDue(organisationId);
+  const settings = await db.alertSettings.findUnique({
+    where: { organisationId },
+  });
+
+  await checkRunwayAlert(organisationId, settings);
+  await checkOverdueInvoices(organisationId, settings);
+  await checkLargeBillsDue(organisationId, settings);
 }
 
-async function checkRunwayAlert(organisationId: string): Promise<void> {
+async function checkRunwayAlert(
+  organisationId: string,
+  settings: { runwayWarningDays: number; runwayCriticalDays: number; emailNotifications: boolean; notificationEmail: string | null } | null
+): Promise<void> {
   const snapshots = await db.cashFlowSnapshot.findMany({
     where: { organisationId },
     orderBy: { date: "desc" },
@@ -30,19 +41,34 @@ async function checkRunwayAlert(organisationId: string): Promise<void> {
 
   const runwayDays = Number(latest.runningBalance) / avgDailyBurn;
 
+  const warningDays = settings?.runwayWarningDays ?? DEFAULT_RUNWAY_WARNING_DAYS;
+  const criticalDays = settings?.runwayCriticalDays ?? DEFAULT_RUNWAY_CRITICAL_DAYS;
+
   let severity: "warning" | "critical" | null = null;
-  if (runwayDays <= RUNWAY_CRITICAL_DAYS) severity = "critical";
-  else if (runwayDays <= RUNWAY_WARNING_DAYS) severity = "warning";
+  if (runwayDays <= criticalDays) severity = "critical";
+  else if (runwayDays <= warningDays) severity = "warning";
 
   if (!severity) return;
 
-  await upsertAlert(organisationId, "low_runway", severity, {
+  const alert = await upsertAlert(organisationId, "low_runway", severity, {
     title: `Low cash runway: ~${Math.round(runwayDays)} days`,
     body: `At your current spend rate, cash will run out in approximately ${Math.round(runwayDays)} days. Consider reviewing upcoming expenses or accelerating collections.`,
   });
+
+  if (alert && settings?.emailNotifications && settings.notificationEmail) {
+    await sendAlertEmail({
+      to: settings.notificationEmail,
+      subject: alert.title,
+      body: alert.body,
+      severity,
+    });
+  }
 }
 
-async function checkOverdueInvoices(organisationId: string): Promise<void> {
+async function checkOverdueInvoices(
+  organisationId: string,
+  settings: { emailNotifications: boolean; notificationEmail: string | null } | null
+): Promise<void> {
   const now = new Date();
   const overdue = await db.invoice.findMany({
     where: {
@@ -61,13 +87,25 @@ async function checkOverdueInvoices(organisationId: string): Promise<void> {
     0
   );
 
-  await upsertAlert(organisationId, "overdue_invoice", "warning", {
+  const alert = await upsertAlert(organisationId, "overdue_invoice", "warning", {
     title: `${overdue.length} overdue invoice${overdue.length > 1 ? "s" : ""} ($${totalOverdue.toLocaleString()})`,
     body: `You have ${overdue.length} overdue invoices totaling $${totalOverdue.toLocaleString()} outstanding. The oldest overdue customer is ${overdue[0].customer}.`,
   });
+
+  if (alert && settings?.emailNotifications && settings.notificationEmail) {
+    await sendAlertEmail({
+      to: settings.notificationEmail,
+      subject: alert.title,
+      body: alert.body,
+      severity: "warning",
+    });
+  }
 }
 
-async function checkLargeBillsDue(organisationId: string): Promise<void> {
+async function checkLargeBillsDue(
+  organisationId: string,
+  settings: { emailNotifications: boolean; notificationEmail: string | null } | null
+): Promise<void> {
   const in7Days = new Date();
   in7Days.setDate(in7Days.getDate() + 7);
 
@@ -88,10 +126,19 @@ async function checkLargeBillsDue(organisationId: string): Promise<void> {
     0
   );
 
-  await upsertAlert(organisationId, "large_bill_due", "warning", {
+  const alert = await upsertAlert(organisationId, "large_bill_due", "warning", {
     title: `${upcoming.length} bill${upcoming.length > 1 ? "s" : ""} due in 7 days ($${totalDue.toLocaleString()})`,
     body: `${upcoming.length} bills totaling $${totalDue.toLocaleString()} are due within 7 days. Largest: ${upcoming[0].vendor} ($${Number(upcoming[0].amount).toLocaleString()}).`,
   });
+
+  if (alert && settings?.emailNotifications && settings.notificationEmail) {
+    await sendAlertEmail({
+      to: settings.notificationEmail,
+      subject: alert.title,
+      body: alert.body,
+      severity: "warning",
+    });
+  }
 }
 
 async function upsertAlert(
@@ -99,14 +146,14 @@ async function upsertAlert(
   type: string,
   severity: "warning" | "critical",
   content: { title: string; body: string }
-): Promise<void> {
+) {
   // Resolve any existing open alerts of this type, then create a fresh one
   await db.alert.updateMany({
     where: { organisationId, type, resolvedAt: null },
     data: { resolvedAt: new Date() },
   });
 
-  await db.alert.create({
+  return db.alert.create({
     data: {
       organisationId,
       type,
@@ -115,4 +162,38 @@ async function upsertAlert(
       body: content.body,
     },
   });
+}
+
+/**
+ * Compute projected runway days for a given organisation.
+ * Returns null if there's not enough data.
+ */
+export async function getRunwayProjection(organisationId: string): Promise<{
+  runwayDays: number;
+  avgDailyBurn: number;
+  currentBalance: number;
+  projectedZeroDate: Date | null;
+} | null> {
+  const snapshots = await db.cashFlowSnapshot.findMany({
+    where: { organisationId },
+    orderBy: { date: "desc" },
+    take: 30,
+  });
+
+  if (snapshots.length < 7) return null;
+
+  const latest = snapshots[0];
+  const currentBalance = Number(latest.runningBalance);
+  const avgDailyBurn =
+    snapshots.reduce((sum, s) => sum + Number(s.cashOut), 0) / snapshots.length;
+
+  if (avgDailyBurn <= 0) return null;
+
+  const runwayDays = currentBalance / avgDailyBurn;
+  const projectedZeroDate =
+    runwayDays > 0
+      ? new Date(Date.now() + runwayDays * 86400000)
+      : null;
+
+  return { runwayDays: Math.round(runwayDays), avgDailyBurn: Math.round(avgDailyBurn), currentBalance, projectedZeroDate };
 }
