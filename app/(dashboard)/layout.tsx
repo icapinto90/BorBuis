@@ -4,6 +4,7 @@ const navItems = [
   { href: "/dashboard", label: "Cash Flow" },
   { href: "/receivables", label: "Receivables" },
   { href: "/payables", label: "Payables" },
+  { href: "/revenue", label: "Revenue" },
   { href: "/settings", label: "Settings" },
 ];
 
